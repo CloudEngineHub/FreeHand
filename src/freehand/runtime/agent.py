@@ -57,6 +57,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
+    from . import imagefiles as _images
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -65,6 +66,7 @@ except ImportError:                    # run as a script (container mode): its o
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
+    import imagefiles as _images  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -934,7 +936,7 @@ class Agent:
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
         self.load_transcript_if_edited(when="between turns")
         old = self.provider.name
-        items = _providers.convert(self.items, old, provider)
+        items = _providers.convert(_images.capture(self), old, provider)
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
@@ -1000,6 +1002,8 @@ class Agent:
                 + "; nothing from that response was kept or run")
 
     def save_transcript(self, good: bool = True) -> None:
+        if hasattr(self, "provider"):
+            self.items = _images.capture(self)
         self.meta["transcript_edit_pending"] = self.edited_pending
         raw = write_json(self.h / "transcript.json", {"items": self.items})
         self.saved_bytes = len(raw)
@@ -1719,6 +1723,11 @@ class Agent:
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             self._check_cancel()
             self.load_transcript_if_edited()
+            # Older histories and offline edits may still refer to local files. Freeze them before the first send.
+            frozen = _images.capture(self)
+            if frozen is not self.items:
+                self.items = frozen
+                self.save_transcript()
             self.flush_notes()
             for text, images in self.take_pending():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
