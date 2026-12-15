@@ -1397,6 +1397,18 @@ class Agent:
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
 
+    def _budget_stop(self) -> str | None:
+        limit = self.cfg.get("max_cost_usd")
+        if limit is None:
+            return None
+        if not self.meta.get("cost_known", True):
+            return (f"Cannot enforce max_cost_usd={limit}: past spending is unknown. "
+                    "Start a new session with known pricing (pricing_per_token) and a remaining budget. "
+                    "Setting prices now cannot recover past costs.")
+        if self.meta["cost_usd"] >= float(limit):
+            return f"max_cost_usd={limit} reached"
+        return None
+
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
         self.observe(kind, **fields)
@@ -1429,6 +1441,9 @@ class Agent:
             for messages, previous, split in tasks:
                 if not messages and not previous:
                     continue
+                # A split summary can have spent the budget on its first part.
+                if stop := self._budget_stop():
+                    raise ValueError(stop)
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
@@ -1715,8 +1730,8 @@ class Agent:
             m = self.meta
             if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+            if reason := self._budget_stop():
+                return "stopped_max_cost", reason
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
@@ -1727,8 +1742,8 @@ class Agent:
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+            if reason := self._budget_stop():
+                return "stopped_max_cost", reason
             if progress is not None:
                 note = progress.note()
                 if note:
