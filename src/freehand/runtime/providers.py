@@ -1639,6 +1639,26 @@ class Copilot(Chat):
 
     def __init__(self) -> None:
         self.bridge = None
+        self._applied: tuple[Any, Any] | None = None
+        self._ceiling = 0
+
+    def apply_window(self, agent: Any) -> None:
+        cfg = agent.cfg
+        sample = agent.meta.get("copilot_window")
+        if not isinstance(sample, dict) or sample.get("model") != cfg.get("model"):
+            return
+        limit = sample.get("limit")
+        if type(limit) is not int or limit <= 0:
+            return
+        # A previous measurement must not become a permanent ceiling if the active tier changes.
+        if self._applied != (cfg["model"], cfg.get("context_window")):
+            configured = cfg.get("context_window")
+            try:
+                self._ceiling = int(configured) if not isinstance(configured, bool) else 0
+            except (TypeError, ValueError, OverflowError):
+                self._ceiling = 0
+        cfg["context_window"] = min(limit, self._ceiling) if self._ceiling > 0 else limit
+        self._applied = (cfg["model"], cfg["context_window"])
 
     def close(self) -> None:
         if self.bridge is not None:
@@ -1668,8 +1688,13 @@ class Copilot(Chat):
                 agent._response_started = True
                 agent._on_stream(message["event"], message.get("data") or {})
         try:
-            return self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
-                                       check=agent._check_cancel)
+            result = self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
+                                         check=agent._check_cancel)
+            limit = result.get("_provider_context_window")
+            if type(limit) is int and limit > 0 and cfg.get("model") == body["model"]:
+                agent.meta["copilot_window"] = {"model": body["model"], "limit": limit}
+                self.apply_window(agent)
+            return result
         except copilot.CopilotError as exc:
             agent._check_cancel()
             raise HTTPStatusError(exc.status, str(exc)) from None
